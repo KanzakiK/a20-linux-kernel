@@ -10,6 +10,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/soc/amlogic/meson-canvas.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -21,6 +22,7 @@
 #include <drm/drm_gem_atomic_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_print.h>
+#include <drm/drm_vblank.h>
 
 #include "meson_plane.h"
 #include "meson_registers.h"
@@ -529,6 +531,388 @@ static const uint64_t format_modifiers_default[] = {
 	DRM_FORMAT_MOD_LINEAR,
 	DRM_FORMAT_MOD_INVALID,
 };
+
+static const uint32_t cursor_drm_formats[] = {
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_XBGR8888,
+};
+
+static const uint64_t cursor_format_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID,
+};
+
+struct meson_cursor_plane {
+	struct drm_plane base;
+	struct meson_drm *priv;
+};
+
+#define to_meson_cursor_plane(x) container_of(x, struct meson_cursor_plane, base)
+
+static int meson_cursor_plane_atomic_check(struct drm_plane *plane,
+					    struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_plane_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_crtc_state *crtc_state;
+
+	if (!new_plane_state->crtc || !new_plane_state->fb)
+		return 0;
+
+	if (new_plane_state->fb->width > 256 ||
+	    new_plane_state->fb->height > 256)
+		return -EINVAL;
+
+	crtc_state = drm_atomic_get_crtc_state(state, new_plane_state->crtc);
+	if (IS_ERR(crtc_state))
+		return PTR_ERR(crtc_state);
+
+	return drm_atomic_helper_check_plane_state(new_plane_state, crtc_state,
+						   DRM_PLANE_NO_SCALING,
+						   DRM_PLANE_NO_SCALING,
+						   true, true);
+}
+
+static void meson_cursor_fb_work(struct work_struct *work)
+{
+	struct meson_drm *priv = container_of(work, struct meson_drm,
+					      viu.osd2_fb_work);
+	struct drm_framebuffer *fb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->drm->event_lock, flags);
+	fb = priv->viu.osd2_retired_fb;
+	priv->viu.osd2_retired_fb = NULL;
+	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+
+	if (fb)
+		drm_framebuffer_put(fb);
+}
+
+static void meson_cursor_plane_atomic_update(struct drm_plane *plane,
+					      struct drm_atomic_state *state)
+{
+	struct meson_cursor_plane *meson_cursor = to_meson_cursor_plane(plane);
+	struct meson_drm *priv = meson_cursor->priv;
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	struct drm_framebuffer *fb = new_state->fb;
+	struct drm_gem_dma_object *gem;
+	struct drm_rect src, dst;
+	struct drm_framebuffer *stale, *retired;
+	unsigned long flags;
+	u32 ctrl_stat, ctrl_stat2, w0, alpha, format;
+	u32 src_x1, src_y1, src_x2, src_y2;
+
+	if (!fb || !new_state->visible || !new_state->crtc)
+		goto hide;
+
+	src = new_state->src;
+	dst = new_state->dst;
+	if (dst.x1 >= dst.x2 || dst.y1 >= dst.y2)
+		goto hide;
+
+	src_x1 = src.x1 >> 16;
+	src_y1 = src.y1 >> 16;
+	src_x2 = (src.x2 >> 16) - 1;
+	src_y2 = (src.y2 >> 16) - 1;
+	if (src_x2 < src_x1 || src_y2 < src_y1)
+		goto hide;
+
+	format = fb->format->format;
+	switch (format) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+		w0 = (priv->canvas_id_osd2 << OSD_CANVAS_SEL) |
+		     OSD_ENDIANNESS_LE | OSD_BLK_MODE_32 |
+		     OSD_COLOR_MATRIX_32_ARGB;
+		break;
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_ABGR8888:
+		w0 = (priv->canvas_id_osd2 << OSD_CANVAS_SEL) |
+		     OSD_ENDIANNESS_LE | OSD_BLK_MODE_32 |
+		     OSD_COLOR_MATRIX_32_ABGR;
+		break;
+	default:
+		goto hide;
+	}
+
+	gem = drm_fb_dma_get_gem_obj(fb, 0);
+	if (!gem)
+		goto hide;
+
+	alpha = new_state->alpha;
+	if (alpha > 0xffff)
+		alpha = 0xffff;
+	alpha = (alpha * 0x100 + 0x7fff) / 0xffff;
+
+	ctrl_stat = OSD_ENABLE | OSD_BLK0_ENABLE |
+		    (alpha << OSD_GLOBAL_ALPHA_SHIFT);
+	ctrl_stat2 = readl(priv->io_base + _REG(VIU_OSD2_CTRL_STAT2));
+	if (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_XBGR8888)
+		ctrl_stat2 |= OSD_REPLACE_EN;
+	else
+		ctrl_stat2 &= ~OSD_REPLACE_EN;
+
+	drm_framebuffer_get(fb);
+
+	spin_lock_irqsave(&priv->drm->event_lock, flags);
+	priv->viu.osd2_ctrl_stat = ctrl_stat;
+	priv->viu.osd2_ctrl_stat2 = ctrl_stat2;
+	priv->viu.osd2_blk0_cfg[0] = w0;
+	priv->viu.osd2_blk0_cfg[1] = (src_x2 << 16) | src_x1;
+	priv->viu.osd2_blk0_cfg[2] = (src_y2 << 16) | src_y1;
+	priv->viu.osd2_blk0_cfg[3] = ((dst.x2 - 1) << 16) | dst.x1;
+	priv->viu.osd2_blk0_cfg[4] = ((dst.y2 - 1) << 16) | dst.y1;
+	priv->viu.osd2_blend_din1_scope_h = ((dst.x2 - 1) << 16) | dst.x1;
+	priv->viu.osd2_blend_din1_scope_v = ((dst.y2 - 1) << 16) | dst.y1;
+	priv->viu.osd2_addr = gem->dma_addr + fb->offsets[0];
+	priv->viu.osd2_stride = fb->pitches[0];
+	priv->viu.osd2_height = fb->height;
+	priv->viu.osd2_enabled = true;
+	stale = priv->viu.osd2_pending_fb;
+	priv->viu.osd2_pending_fb = fb;
+	retired = priv->viu.osd2_retired_fb;
+	priv->viu.osd2_retired_fb = NULL;
+	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+
+	if (stale)
+		drm_framebuffer_put(stale);
+	if (retired)
+		drm_framebuffer_put(retired);
+	return;
+
+hide:
+	spin_lock_irqsave(&priv->drm->event_lock, flags);
+	priv->viu.osd2_enabled = false;
+	stale = priv->viu.osd2_pending_fb;
+	priv->viu.osd2_pending_fb = NULL;
+	retired = priv->viu.osd2_retired_fb;
+	priv->viu.osd2_retired_fb = NULL;
+	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+
+	if (stale)
+		drm_framebuffer_put(stale);
+	if (retired)
+		drm_framebuffer_put(retired);
+}
+
+static void meson_cursor_plane_atomic_disable(struct drm_plane *plane,
+					      struct drm_atomic_state *state)
+{
+	struct meson_cursor_plane *meson_cursor = to_meson_cursor_plane(plane);
+	struct meson_drm *priv = meson_cursor->priv;
+	struct drm_framebuffer *stale, *retired;
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->drm->event_lock, flags);
+	priv->viu.osd2_enabled = false;
+	stale = priv->viu.osd2_pending_fb;
+	priv->viu.osd2_pending_fb = NULL;
+	retired = priv->viu.osd2_retired_fb;
+	priv->viu.osd2_retired_fb = NULL;
+	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+
+	if (stale)
+		drm_framebuffer_put(stale);
+	if (retired)
+		drm_framebuffer_put(retired);
+}
+
+static const struct drm_plane_helper_funcs meson_cursor_plane_helper_funcs = {
+	.atomic_check	= meson_cursor_plane_atomic_check,
+	.atomic_update	= meson_cursor_plane_atomic_update,
+	.atomic_disable	= meson_cursor_plane_atomic_disable,
+};
+
+/*
+ * Apply the pending OSD2 state at vblank. Called from the vsync IRQ, so the
+ * old framebuffer is retired through a work item: drm_framebuffer_put() may
+ * sleep and must not run in hardirq context.
+ */
+void meson_cursor_plane_handle_commit(struct meson_drm *priv)
+{
+	struct drm_framebuffer *old_fb = NULL;
+	unsigned long flags;
+	unsigned int vblank_refs;
+
+	spin_lock_irqsave(&priv->drm->event_lock, flags);
+
+	if (priv->viu.osd2_enabled) {
+		writel_relaxed(priv->viu.osd_blend_ctrl_dual,
+			       priv->io_base + _REG(VIU_OSD_BLEND_CTRL));
+		writel_relaxed(priv->viu.osd2_ctrl_stat,
+			       priv->io_base + _REG(VIU_OSD2_CTRL_STAT));
+		writel_relaxed(priv->viu.osd2_ctrl_stat2,
+			       priv->io_base + _REG(VIU_OSD2_CTRL_STAT2));
+		writel_relaxed(priv->viu.osd2_blk0_cfg[0],
+			       priv->io_base + _REG(VIU_OSD2_BLK0_CFG_W0));
+		writel_relaxed(priv->viu.osd2_blk0_cfg[1],
+			       priv->io_base + _REG(VIU_OSD2_BLK0_CFG_W1));
+		writel_relaxed(priv->viu.osd2_blk0_cfg[2],
+			       priv->io_base + _REG(VIU_OSD2_BLK0_CFG_W2));
+		writel_relaxed(priv->viu.osd2_blk0_cfg[3],
+			       priv->io_base + _REG(VIU_OSD2_BLK0_CFG_W3));
+		writel_relaxed(priv->viu.osd2_blk0_cfg[4],
+			       priv->io_base + _REG(VIU_OSD2_BLK0_CFG_W4));
+		writel_relaxed(priv->viu.osd2_blend_din1_scope_h,
+			       priv->io_base + _REG(VIU_OSD_BLEND_DIN1_SCOPE_H));
+		writel_relaxed(priv->viu.osd2_blend_din1_scope_v,
+			       priv->io_base + _REG(VIU_OSD_BLEND_DIN1_SCOPE_V));
+		meson_canvas_config(priv->canvas, priv->canvas_id_osd2,
+				    priv->viu.osd2_addr,
+				    priv->viu.osd2_stride,
+				    priv->viu.osd2_height,
+				    MESON_CANVAS_WRAP_NONE,
+				    MESON_CANVAS_BLKMODE_LINEAR, 0);
+
+		if (priv->viu.osd2_pending_fb) {
+			old_fb = priv->viu.osd2_fb;
+			priv->viu.osd2_fb = priv->viu.osd2_pending_fb;
+			priv->viu.osd2_pending_fb = NULL;
+		}
+	} else {
+		writel_relaxed(0, priv->io_base + _REG(VIU_OSD2_CTRL_STAT));
+		writel_relaxed(0xffffffff,
+			       priv->io_base + _REG(VIU_OSD_BLEND_DIN1_SCOPE_H));
+		writel_relaxed(0xffffffff,
+			       priv->io_base + _REG(VIU_OSD_BLEND_DIN1_SCOPE_V));
+		writel_relaxed(priv->viu.osd_blend_ctrl_single,
+			       priv->io_base + _REG(VIU_OSD_BLEND_CTRL));
+
+		old_fb = priv->viu.osd2_fb;
+		priv->viu.osd2_fb = NULL;
+	}
+	priv->viu.osd2_commit = false;
+	vblank_refs = priv->viu.osd2_vblank_refs;
+	priv->viu.osd2_vblank_refs = 0;
+
+	if (old_fb) {
+		/*
+		 * atomic_update() and atomic_disable() drain the retired slot
+		 * before arming a new pending framebuffer, so it must be empty.
+		 */
+		WARN_ON_ONCE(priv->viu.osd2_retired_fb);
+		priv->viu.osd2_retired_fb = old_fb;
+		schedule_work(&priv->viu.osd2_fb_work);
+	}
+	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+
+	while (vblank_refs--)
+		drm_crtc_vblank_put(priv->crtc);
+}
+
+/*
+ * Turn OSD2 off when the CRTC is disabled: restore the OSD1-only blend path
+ * and drop all framebuffer references (process context).
+ */
+void meson_cursor_plane_disable(struct meson_drm *priv)
+{
+	struct drm_framebuffer *pending, *fb, *retired;
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->drm->event_lock, flags);
+	priv->viu.osd2_enabled = false;
+	priv->viu.osd2_commit = false;
+	pending = priv->viu.osd2_pending_fb;
+	priv->viu.osd2_pending_fb = NULL;
+	fb = priv->viu.osd2_fb;
+	priv->viu.osd2_fb = NULL;
+	retired = priv->viu.osd2_retired_fb;
+	priv->viu.osd2_retired_fb = NULL;
+	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+
+	writel_relaxed(0, priv->io_base + _REG(VIU_OSD2_CTRL_STAT));
+	writel_relaxed(0xffffffff,
+		       priv->io_base + _REG(VIU_OSD_BLEND_DIN1_SCOPE_H));
+	writel_relaxed(0xffffffff,
+		       priv->io_base + _REG(VIU_OSD_BLEND_DIN1_SCOPE_V));
+	writel_relaxed(priv->viu.osd_blend_ctrl_single,
+		       priv->io_base + _REG(VIU_OSD_BLEND_CTRL));
+
+	if (pending)
+		drm_framebuffer_put(pending);
+	if (fb)
+		drm_framebuffer_put(fb);
+	if (retired)
+		drm_framebuffer_put(retired);
+}
+
+void meson_cursor_plane_fini(struct meson_drm *priv)
+{
+	struct drm_framebuffer *pending, *fb, *retired;
+	unsigned long flags;
+
+	cancel_work_sync(&priv->viu.osd2_fb_work);
+
+	spin_lock_irqsave(&priv->drm->event_lock, flags);
+	pending = priv->viu.osd2_pending_fb;
+	priv->viu.osd2_pending_fb = NULL;
+	fb = priv->viu.osd2_fb;
+	priv->viu.osd2_fb = NULL;
+	retired = priv->viu.osd2_retired_fb;
+	priv->viu.osd2_retired_fb = NULL;
+	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+
+	if (pending)
+		drm_framebuffer_put(pending);
+	if (fb)
+		drm_framebuffer_put(fb);
+	if (retired)
+		drm_framebuffer_put(retired);
+}
+
+static bool meson_cursor_plane_format_mod_supported(struct drm_plane *plane,
+						     u32 format, u64 modifier)
+{
+	return modifier == DRM_FORMAT_MOD_LINEAR;
+}
+
+static const struct drm_plane_funcs meson_cursor_plane_funcs = {
+	.update_plane		= drm_atomic_helper_update_plane,
+	.disable_plane		= drm_atomic_helper_disable_plane,
+	.destroy		= drm_plane_cleanup,
+	.reset			= drm_atomic_helper_plane_reset,
+	.atomic_duplicate_state	= drm_atomic_helper_plane_duplicate_state,
+	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
+	.format_mod_supported	= meson_cursor_plane_format_mod_supported,
+};
+
+int meson_cursor_plane_create(struct meson_drm *priv)
+{
+	struct meson_cursor_plane *meson_cursor;
+	struct drm_plane *plane;
+	int ret;
+
+	meson_cursor = devm_kzalloc(priv->drm->dev, sizeof(*meson_cursor), GFP_KERNEL);
+	if (!meson_cursor)
+		return -ENOMEM;
+
+	meson_cursor->priv = priv;
+	plane = &meson_cursor->base;
+
+	ret = drm_universal_plane_init(priv->drm, plane, 0xFF,
+				       &meson_cursor_plane_funcs,
+				       cursor_drm_formats,
+				       ARRAY_SIZE(cursor_drm_formats),
+				       cursor_format_modifiers,
+				       DRM_PLANE_TYPE_CURSOR,
+				       "meson_cursor_plane");
+	if (ret) {
+		devm_kfree(priv->drm->dev, meson_cursor);
+		return ret;
+	}
+
+	drm_plane_helper_add(plane, &meson_cursor_plane_helper_funcs);
+	drm_plane_create_zpos_immutable_property(plane, 2);
+	drm_plane_create_alpha_property(plane);
+	drm_plane_create_blend_mode_property(plane,
+					     BIT(DRM_MODE_BLEND_PREMULTI) |
+					     BIT(DRM_MODE_BLEND_COVERAGE));
+	INIT_WORK(&priv->viu.osd2_fb_work, meson_cursor_fb_work);
+	priv->cursor_plane = plane;
+	return 0;
+}
 
 int meson_plane_create(struct meson_drm *priv)
 {

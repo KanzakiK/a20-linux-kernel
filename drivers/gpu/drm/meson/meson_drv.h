@@ -10,10 +10,12 @@
 #include <linux/device.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 
 struct drm_crtc;
 struct drm_device;
 struct drm_plane;
+struct drm_framebuffer;
 struct meson_drm;
 struct meson_afbcd_ops;
 
@@ -49,6 +51,7 @@ struct meson_drm {
 
 	struct meson_canvas *canvas;
 	u8 canvas_id_osd1;
+	u8 canvas_id_osd2;
 	u8 canvas_id_vd1_0;
 	u8 canvas_id_vd1_1;
 	u8 canvas_id_vd1_2;
@@ -57,6 +60,7 @@ struct meson_drm {
 	struct drm_crtc *crtc;
 	struct drm_plane *primary_plane;
 	struct drm_plane *overlay_plane;
+	struct drm_plane *cursor_plane;
 	void *encoders[MESON_ENC_LAST];
 
 	const struct meson_drm_soc_limits *limits;
@@ -90,6 +94,24 @@ struct meson_drm {
 		uint32_t osd_blend_din0_scope_v;
 		uint32_t osb_blend0_size;
 		uint32_t osb_blend1_size;
+
+		bool osd2_enabled;
+		bool osd2_commit;
+		unsigned int osd2_vblank_refs;
+		uint32_t osd_blend_ctrl_single;
+		uint32_t osd_blend_ctrl_dual;
+		uint32_t osd2_ctrl_stat;
+		uint32_t osd2_ctrl_stat2;
+		uint32_t osd2_blk0_cfg[5];
+		uint32_t osd2_addr;
+		uint32_t osd2_stride;
+		uint32_t osd2_height;
+		uint32_t osd2_blend_din1_scope_h;
+		uint32_t osd2_blend_din1_scope_v;
+		struct drm_framebuffer *osd2_fb;
+		struct drm_framebuffer *osd2_pending_fb;
+		struct drm_framebuffer *osd2_retired_fb;
+		struct work_struct osd2_fb_work;
 
 		bool vd1_enabled;
 		bool vd1_commit;

@@ -12,8 +12,10 @@
 #include <linux/bitfield.h>
 #include <linux/soc/amlogic/meson-canvas.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_device.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_vblank.h>
@@ -150,13 +152,31 @@ static void meson_g12a_crtc_atomic_disable(struct drm_crtc *crtc,
 {
 	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
 	struct meson_drm *priv = meson_crtc->priv;
+	unsigned long flags;
+	unsigned int vblank_refs = 0;
 
 	DRM_DEBUG_DRIVER("\n");
+
+	if (priv->cursor_plane) {
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		priv->viu.osd2_enabled = false;
+		priv->viu.osd2_commit = false;
+		vblank_refs = priv->viu.osd2_vblank_refs;
+		priv->viu.osd2_vblank_refs = 0;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		while (vblank_refs--)
+			drm_crtc_vblank_put(crtc);
+	}
 
 	drm_crtc_vblank_off(crtc);
 
 	priv->viu.osd1_enabled = false;
 	priv->viu.osd1_commit = false;
+
+	priv->viu.osd2_enabled = false;
+	priv->viu.osd2_commit = false;
+	if (priv->cursor_plane)
+		meson_cursor_plane_disable(priv);
 
 	priv->viu.vd1_enabled = false;
 	priv->viu.vd1_commit = false;
@@ -221,9 +241,36 @@ static void meson_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
 	struct meson_drm *priv = meson_crtc->priv;
+	unsigned long flags;
+	bool hold_vblank;
+	int ret = 0;
 
 	priv->viu.osd1_commit = true;
 	priv->viu.vd1_commit = true;
+
+	if (!priv->cursor_plane)
+		return;
+
+	/*
+	 * OSD2 state is written from the vblank IRQ. Keep a vblank reference
+	 * for this pending commit so DRM cannot disable the VSYNC IRQ before
+	 * the cursor update reaches the hardware. Each reference is dropped
+	 * by meson_cursor_plane_handle_commit() at the vblank that consumes it.
+	 */
+	hold_vblank = crtc->state->active &&
+		      !drm_atomic_crtc_needs_modeset(crtc->state);
+	if (hold_vblank)
+		ret = drm_crtc_vblank_get(crtc);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	priv->viu.osd2_commit = true;
+	if (hold_vblank && !ret)
+		priv->viu.osd2_vblank_refs++;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	if (hold_vblank && ret)
+		drm_err(priv->drm,
+			"Failed to hold vblank for OSD2 update: %d\n", ret);
 }
 
 static const struct drm_crtc_helper_funcs meson_crtc_helper_funcs = {
@@ -387,6 +434,9 @@ void meson_crtc_irq(struct meson_drm *priv)
 
 		priv->viu.osd1_commit = false;
 	}
+
+	if (priv->viu.osd2_commit)
+		meson_cursor_plane_handle_commit(priv);
 
 	/* Update the VD1 registers */
 	if (priv->viu.vd1_enabled && priv->viu.vd1_commit) {
@@ -685,7 +735,7 @@ int meson_crtc_create(struct meson_drm *priv)
 	meson_crtc->priv = priv;
 	crtc = &meson_crtc->base;
 	ret = drmm_crtc_init_with_planes(priv->drm, crtc,
-					priv->primary_plane, NULL,
+					priv->primary_plane, priv->cursor_plane,
 					&meson_crtc_funcs, "meson_crtc");
 	if (ret) {
 		dev_err(priv->drm->dev, "Failed to init CRTC\n");

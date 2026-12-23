@@ -78,32 +78,52 @@ static int eotf_bypass_coeff[EOTF_COEFF_SIZE] = {
 	EOTF_COEFF_RIGHTSHIFT /* right shift */
 };
 
-static void meson_viu_set_g12a_osd1_matrix(struct meson_drm *priv,
-					   int *m, bool csc_on)
+static void meson_viu_set_g12a_osd_matrix(struct meson_drm *priv,
+					  int *m, bool csc_on)
 {
-	/* VPP WRAP OSD1 matrix */
+	/* VPP WRAP OSD1/OSD2 matrices */
 	writel(((m[0] & 0xfff) << 16) | (m[1] & 0xfff),
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_PRE_OFFSET0_1));
+	writel(((m[0] & 0xfff) << 16) | (m[1] & 0xfff),
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_PRE_OFFSET0_1));
 	writel(m[2] & 0xfff,
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_PRE_OFFSET2));
+	writel(m[2] & 0xfff,
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_PRE_OFFSET2));
 	writel(((m[3] & 0x1fff) << 16) | (m[4] & 0x1fff),
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_COEF00_01));
+	writel(((m[3] & 0x1fff) << 16) | (m[4] & 0x1fff),
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_COEF00_01));
 	writel(((m[5] & 0x1fff) << 16) | (m[6] & 0x1fff),
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_COEF02_10));
+	writel(((m[5] & 0x1fff) << 16) | (m[6] & 0x1fff),
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_COEF02_10));
 	writel(((m[7] & 0x1fff) << 16) | (m[8] & 0x1fff),
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_COEF11_12));
+	writel(((m[7] & 0x1fff) << 16) | (m[8] & 0x1fff),
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_COEF11_12));
 	writel(((m[9] & 0x1fff) << 16) | (m[10] & 0x1fff),
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_COEF20_21));
+	writel(((m[9] & 0x1fff) << 16) | (m[10] & 0x1fff),
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_COEF20_21));
 	writel((m[11] & 0x1fff),
 		priv->io_base +	_REG(VPP_WRAP_OSD1_MATRIX_COEF22));
+	writel((m[11] & 0x1fff),
+		priv->io_base +	_REG(VPP_WRAP_OSD2_MATRIX_COEF22));
 
 	writel(((m[18] & 0xfff) << 16) | (m[19] & 0xfff),
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_OFFSET0_1));
+	writel(((m[18] & 0xfff) << 16) | (m[19] & 0xfff),
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_OFFSET0_1));
 	writel(m[20] & 0xfff,
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_OFFSET2));
+	writel(m[20] & 0xfff,
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_OFFSET2));
 
 	writel_bits_relaxed(BIT(0), csc_on ? BIT(0) : 0,
 		priv->io_base + _REG(VPP_WRAP_OSD1_MATRIX_EN_CTRL));
+	writel_bits_relaxed(BIT(0), csc_on ? BIT(0) : 0,
+		priv->io_base + _REG(VPP_WRAP_OSD2_MATRIX_EN_CTRL));
 }
 
 static void meson_viu_set_osd_matrix(struct meson_drm *priv,
@@ -426,7 +446,7 @@ void meson_viu_init(struct meson_drm *priv)
 	    meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXL))
 		meson_viu_load_matrix(priv);
 	else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
-		meson_viu_set_g12a_osd1_matrix(priv, RGB709_to_YUV709l_coeff,
+		meson_viu_set_g12a_osd_matrix(priv, RGB709_to_YUV709l_coeff,
 					       true);
 		/* fix green/pink color distortion from vendor u-boot */
 		writel_bits_relaxed(OSD1_HDR2_CTRL_REG_ONLY_MAT |
@@ -468,17 +488,45 @@ void meson_viu_init(struct meson_drm *priv)
 			priv->io_base + _REG(VD2_IF0_LUMA_FIFO_SIZE));
 
 	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
-		u32 val = (u32)VIU_OSD_BLEND_REORDER(0, 1) |
-			  (u32)VIU_OSD_BLEND_REORDER(1, 0) |
-			  (u32)VIU_OSD_BLEND_REORDER(2, 0) |
-			  (u32)VIU_OSD_BLEND_REORDER(3, 0) |
-			  (u32)VIU_OSD_BLEND_DIN_EN(1) |
-			  (u32)VIU_OSD_BLEND1_DIN3_BYPASS_TO_DOUT1 |
-			  (u32)VIU_OSD_BLEND1_DOUT_BYPASS_TO_BLEND2 |
-			  (u32)VIU_OSD_BLEND_DIN0_BYPASS_TO_DOUT0 |
-			  (u32)VIU_OSD_BLEND_BLEN2_PREMULT_EN(1) |
-			  (u32)VIU_OSD_BLEND_HOLD_LINES(4);
-		writel_relaxed(val, priv->io_base + _REG(VIU_OSD_BLEND_CTRL));
+		/*
+		 * Single OSD1 plane: the original upstream routing, OSD1 in DIN0
+		 * bypassing blend0 straight to DOUT0.
+		 */
+		u32 blend_single = (u32)VIU_OSD_BLEND_REORDER(0, 1) |
+				   (u32)VIU_OSD_BLEND_REORDER(1, 0) |
+				   (u32)VIU_OSD_BLEND_REORDER(2, 0) |
+				   (u32)VIU_OSD_BLEND_REORDER(3, 0) |
+				   (u32)VIU_OSD_BLEND_DIN_EN(1) |
+				   (u32)VIU_OSD_BLEND1_DIN3_BYPASS_TO_DOUT1 |
+				   (u32)VIU_OSD_BLEND1_DOUT_BYPASS_TO_BLEND2 |
+				   (u32)VIU_OSD_BLEND_DIN0_BYPASS_TO_DOUT0 |
+				   (u32)VIU_OSD_BLEND_BLEN2_PREMULT_EN(1) |
+				   (u32)VIU_OSD_BLEND_HOLD_LINES(4);
+		/*
+		 * OSD2 (cursor) plane: OSD1 in DIN0, OSD2 in DIN1, DIN0 bypass
+		 * cleared so blend0 mixes both. DIN2/DIN3 remain unused.
+		 */
+		u32 blend_dual = (u32)VIU_OSD_BLEND_REORDER(0, 1) |
+				 (u32)VIU_OSD_BLEND_REORDER(1, 2) |
+				 (u32)VIU_OSD_BLEND_REORDER(2, 0) |
+				 (u32)VIU_OSD_BLEND_REORDER(3, 0) |
+				 (u32)VIU_OSD_BLEND_DIN_EN(3) |
+				 (u32)VIU_OSD_BLEND1_DIN3_BYPASS_TO_DOUT1 |
+				 (u32)VIU_OSD_BLEND1_DOUT_BYPASS_TO_BLEND2 |
+				 (u32)VIU_OSD_BLEND_BLEN2_PREMULT_EN(3) |
+				 (u32)VIU_OSD_BLEND_HOLD_LINES(4);
+
+		priv->viu.osd_blend_ctrl_single = blend_single;
+		priv->viu.osd_blend_ctrl_dual = blend_dual;
+		writel_relaxed(blend_single,
+			       priv->io_base + _REG(VIU_OSD_BLEND_CTRL));
+		/* Fixed alpha-divider fields, from vendor set_osd_blend_reg(). */
+		writel_relaxed((3 << 4) | (3 << 16), priv->io_base + _REG(VIU_OSD_BLEND_CTRL1));
+		/* Keep the OSD2 blend input empty until the cursor commits. */
+		writel_relaxed(0xffffffff,
+			       priv->io_base + _REG(VIU_OSD_BLEND_DIN1_SCOPE_H));
+		writel_relaxed(0xffffffff,
+			       priv->io_base + _REG(VIU_OSD_BLEND_DIN1_SCOPE_V));
 
 		writel_relaxed(OSD_BLEND_PATH_SEL_ENABLE,
 			       priv->io_base + _REG(OSD1_BLEND_SRC_CTRL));
@@ -503,4 +551,7 @@ void meson_viu_init(struct meson_drm *priv)
 	priv->viu.osd1_enabled = false;
 	priv->viu.osd1_commit = false;
 	priv->viu.osd1_interlace = false;
+	priv->viu.osd2_enabled = false;
+	priv->viu.osd2_commit = false;
+	priv->viu.osd2_vblank_refs = 0;
 }

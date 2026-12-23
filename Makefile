@@ -5,6 +5,10 @@ SUBLEVEL = 66
 EXTRAVERSION =
 NAME = Baby Opossum Posse
 
+# A20 board: keep plain `make` release compatible with /lib/modules/6.18.66-ophub.
+# Also keeps scripts/setlocalversion from appending "+" on this dirty work tree.
+export LOCALVERSION ?= -ophub
+
 # *DOCUMENTATION*
 # To see a list of typical targets execute "make help"
 # More info can be located in ./README

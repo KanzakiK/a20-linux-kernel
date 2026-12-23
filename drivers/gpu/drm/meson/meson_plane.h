@@ -14,5 +14,9 @@
 #include "meson_drv.h"
 
 int meson_plane_create(struct meson_drm *priv);
+int meson_cursor_plane_create(struct meson_drm *priv);
+void meson_cursor_plane_handle_commit(struct meson_drm *priv);
+void meson_cursor_plane_disable(struct meson_drm *priv);
+void meson_cursor_plane_fini(struct meson_drm *priv);
 
 #endif /* __MESON_PLANE_H */

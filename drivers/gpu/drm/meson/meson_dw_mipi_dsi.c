@@ -153,6 +153,27 @@ static void dw_mipi_dsi_phy_power_off(void *priv_data)
 	clk_rate_exclusive_put(mipi_dsi->bit_clk);
 }
 
+static void meson_dw_mipi_dsi_post_enable(void *priv_data)
+{
+	struct meson_dw_mipi_dsi *mipi_dsi = priv_data;
+
+	/*
+	 * A20 internal ST7701S: initial bring-up stays on the proven RGB666
+	 * path. Only after DW-DSI has enabled video mode, select the 24-bit
+	 * DPI/VENC path that Android uses. This also runs on every resume or
+	 * output re-enable, after the next pre-enable has restored RGB666.
+	 */
+	writel_relaxed(0x00000005, mipi_dsi->base + 0x10);
+	writel_relaxed(FIELD_PREP(MIPI_DSI_TOP_DPI_COLOR_MODE, DPI_COLOR_24BIT) |
+		       FIELD_PREP(MIPI_DSI_TOP_IN_COLOR_MODE, VENC_IN_COLOR_24B) |
+		       FIELD_PREP(MIPI_DSI_TOP_COMP2_SEL, 2) |
+		       FIELD_PREP(MIPI_DSI_TOP_COMP1_SEL, 1) |
+		       FIELD_PREP(MIPI_DSI_TOP_COMP0_SEL, 0),
+		       mipi_dsi->base + MIPI_DSI_TOP_CNTL);
+	dev_info_once(mipi_dsi->dev,
+		      "A20 internal panel: video enabled on RGB666, switched DPI/VENC to RGB888\n");
+}
+
 static int
 dw_mipi_dsi_get_lane_mbps(void *priv_data, const struct drm_display_mode *mode,
 			  unsigned long mode_flags, u32 lanes, u32 format,
@@ -164,6 +185,13 @@ dw_mipi_dsi_get_lane_mbps(void *priv_data, const struct drm_display_mode *mode,
 	mipi_dsi->mode = mode;
 
 	bpp = mipi_dsi_pixel_format_to_bpp(mipi_dsi->dsi_device->format);
+	/* ZH035IA-01A: RGB666 is transmitted as 18bpp (LOOSELY18_EN).
+	 * The generic 24bpp calculation requests 370.8MHz, above gp0_pll's
+	 * 277.5MHz limit. Keep the stable 18bpp calculation for initial
+	 * bring-up; the post-enable callback switches only the color path.
+	 */
+	if (mipi_dsi->dsi_device->format == MIPI_DSI_FMT_RGB666)
+		bpp = 18;
 
 	phy_mipi_dphy_get_default_config(mode->clock * 1000,
 					 bpp, mipi_dsi->dsi_device->lanes,
@@ -267,6 +295,7 @@ static int meson_dw_mipi_dsi_probe(struct platform_device *pdev)
 {
 	struct meson_dw_mipi_dsi *mipi_dsi;
 	struct device *dev = &pdev->dev;
+	struct device_node *panel;
 
 	mipi_dsi = devm_kzalloc(dev, sizeof(*mipi_dsi), GFP_KERNEL);
 	if (!mipi_dsi)
@@ -317,6 +346,11 @@ static int meson_dw_mipi_dsi_probe(struct platform_device *pdev)
 	mipi_dsi->pdata.max_data_lanes = 4;
 	mipi_dsi->pdata.phy_ops = &meson_dw_mipi_dsi_phy_ops;
 	mipi_dsi->pdata.host_ops = &meson_dw_mipi_dsi_host_ops;
+	panel = of_find_compatible_node(NULL, NULL, "powkiddy,zh035ia-01a");
+	if (panel) {
+		mipi_dsi->pdata.post_enable = meson_dw_mipi_dsi_post_enable;
+		of_node_put(panel);
+	}
 	mipi_dsi->pdata.priv_data = mipi_dsi;
 	platform_set_drvdata(pdev, mipi_dsi);
 

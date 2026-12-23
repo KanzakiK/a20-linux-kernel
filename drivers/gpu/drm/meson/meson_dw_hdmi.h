@@ -156,5 +156,6 @@
  * Bit     0 R  filtered HPD status.
  */
 #define HDMITX_TOP_STAT0                        (0x00E)
+#define HDMITX_TOP_STAT0_HPD                    BIT(0)
 
 #endif /* __MESON_DW_HDMI_H */
